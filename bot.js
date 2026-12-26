@@ -108,6 +108,8 @@ function parseNum(str) {
 let sharedBrowser = null;
 let browserStarting = null;
 const MAX_CONCURRENT_CHECKS = 2;
+// Longest one browser check may hold a slot before Chromium is restarted.
+const CHECK_TIMEOUT = 45000;
 let runningChecks = 0;
 const checkQueue = [];
 
@@ -292,6 +294,8 @@ async function checkOnce(username) {
   let page = null;
   let browser = null;
   let slotAcquired = false;
+  let timer = null;
+  let stuck = false;
 
   try {
     await acquireCheckSlot();
@@ -300,6 +304,16 @@ async function checkOnce(username) {
     console.log(`[check] ${username} starting (${runningChecks}/${MAX_CONCURRENT_CHECKS} slots used)`);
 
     browser = await getBrowser();
+
+    // A frozen Chromium never answers, so kill it; the pending call then
+    // fails, the slot is freed and the next check launches a fresh browser.
+    timer = setTimeout(() => {
+      stuck = true;
+      console.warn(`[check] ${username} took over ${CHECK_TIMEOUT / 1000}s. Restarting Chromium.`);
+      if (sharedBrowser === browser) sharedBrowser = null;
+      browser.process()?.kill('SIGKILL');
+    }, CHECK_TIMEOUT);
+
     page = await browser.newPage();
 
     // Keep page operations bounded while allowing the CDP protocol itself
@@ -391,7 +405,8 @@ async function checkOnce(username) {
     return null;
   } finally {
     // Close ONLY the page, never the shared Chromium instance.
-    if (page) await page.close().catch(() => {});
+    clearTimeout(timer);
+    if (page && !stuck) await page.close().catch(() => {});
     if (slotAcquired) releaseCheckSlot();
   }
 }
@@ -408,8 +423,18 @@ async function closeSharedBrowser() {
   }
 }
 
+// One check per account at a time. A watch that ticks while the last check is
+// still running shares its result instead of growing the queue.
+const inFlight = new Map();
+function check(username) {
+  if (!inFlight.has(username)) {
+    inFlight.set(username, checkWithRetries(username).finally(() => inFlight.delete(username)));
+  }
+  return inFlight.get(username);
+}
+
 // Retry wrapper
-async function check(username, retries = 2) {
+async function checkWithRetries(username, retries = 2) {
   for (let i = 0; i < retries; i++) {
     const result = await checkOnce(username);
     if (result !== null) return result;
