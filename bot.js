@@ -221,7 +221,74 @@ function releaseCheckSlot() {
   if (next) next();
 }
 
+// ─── Logged-in check (used only when IG_SESSIONID is set) ────────────────────
+// Asks Instagram's profile API directly, without Chromium.
+// Returns account info, or null when Instagram would not answer.
+function igApi(username) {
+  return require('axios').get('https://www.instagram.com/api/v1/users/web_profile_info/', {
+    params: { username },
+    headers: {
+      'User-Agent': IG_HEADERS['User-Agent'],
+      'x-ig-app-id': '936619743392459',
+      'Cookie': `sessionid=${process.env.IG_SESSIONID.trim()}`,
+      'Referer': 'https://www.instagram.com/'
+    },
+    timeout: 20000,
+    maxRedirects: 0,
+    validateStatus: () => true
+  });
+}
+
+async function checkWithSession(username) {
+  const missing = { banned: true, followers: null, following: null, posts: null, profilePic: null, bio: '', isVerified: false };
+  try {
+    const res  = await igApi(username);
+    const user = res.data?.data?.user;
+
+    if (res.status === 200 && user) {
+      let profilePic = null;
+      const picUrl = user.profile_pic_url_hd || user.profile_pic_url;
+      if (picUrl) {
+        try {
+          const pic = await require('axios').get(picUrl, { responseType: 'arraybuffer', timeout: 8000, headers: IG_HEADERS });
+          profilePic = Buffer.from(pic.data);
+        } catch (_) {}
+      }
+      console.log(`[check] ${username} session: followers=${user.edge_followed_by?.count}`);
+      return {
+        banned: false,
+        followers: String(user.edge_followed_by?.count ?? 0),
+        following: String(user.edge_follow?.count ?? 0),
+        posts: String(user.edge_owner_to_timeline_media?.count ?? 0),
+        profilePic,
+        bio: user.biography || '',
+        isVerified: !!user.is_verified
+      };
+    }
+
+    if (res.status === 200 && res.data?.data && !user) return missing;
+
+    if (res.status === 404) {
+      // Trust a 404 only if the same cookie can still read a known account.
+      const control = await igApi('instagram');
+      if (control.status === 200 && control.data?.data?.user) return missing;
+    }
+
+    console.warn(`[check] ${username} session check got HTTP ${res.status}. IG_SESSIONID may be expired or rate limited.`);
+    return null;
+  } catch (err) {
+    console.error(`[check] ${username} session check failed:`, err.message);
+    return null;
+  }
+}
+
 async function checkOnce(username) {
+  if (process.env.IG_SESSIONID) {
+    await acquireCheckSlot();
+    try { return await checkWithSession(username); }
+    finally { releaseCheckSlot(); }
+  }
+
   let page = null;
   let browser = null;
   let slotAcquired = false;
@@ -307,6 +374,13 @@ async function checkOnce(username) {
       } catch (e) {
         console.log(`[check] ${username} XHR pic failed:`, e.message);
       }
+    }
+
+    // Empty data usually means Instagram showed a login page, not that the account is banned.
+    if (!raw) {
+      const unavailable = await page.evaluate(() =>
+        /Sorry, this page isn.t available|Profile isn.t available/i.test(document.body?.innerText || ''));
+      if (!unavailable) return null;
     }
 
     const banned = !followers && !following;
