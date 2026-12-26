@@ -43,9 +43,6 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`[HTTP] Health server listening on port ${PORT}`);
 });
 
-// A stray failed promise is logged instead of taking the bot down.
-process.on('unhandledRejection', err => console.error('[unhandled]', err));
-
 // ─── Database and Discord Bot ─────────────────────────────────────────────────
 const db = require('./db');
 const bot = require('./bot');
