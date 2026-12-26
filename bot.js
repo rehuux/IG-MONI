@@ -88,10 +88,261 @@ const client = new Client({
   ]
 });
 
-// ─── Instagram Checker (see checker.js) ──────────────────────────────────────
-const { check, every, closeSharedBrowser } = require('./checker');
+// ─── Instagram Checker (Puppeteer — real Chrome browser) ─────────────────────
+const IG_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  'Accept': 'image/*'
+};
 
-client.on('error', err => console.error('[discord]', err.message));
+function parseNum(str) {
+  if (!str) return null;
+  str = str.trim();
+  if (/[Kk]$/.test(str)) return String(Math.round(parseFloat(str) * 1000));
+  if (/[Mm]$/.test(str)) return String(Math.round(parseFloat(str) * 1000000));
+  if (/[Bb]$/.test(str)) return String(Math.round(parseFloat(str) * 1000000000));
+  return str.replace(/,/g, '');
+}
+
+// ─── Shared Puppeteer browser + concurrency limiter ──────────────────────────
+// One Chromium instance for the whole bot. At most 2 pages/checks run at once.
+let sharedBrowser = null;
+let browserStarting = null;
+const MAX_CONCURRENT_CHECKS = 2;
+let runningChecks = 0;
+const checkQueue = [];
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function getChromePath() {
+  let chromePath = process.env.PUPPETEER_EXECUTABLE_PATH || undefined;
+
+  // Running inside pkg exe — find bundled/downloaded Chrome.
+  if (!chromePath && typeof process.pkg !== 'undefined') {
+    const exeDir = path.dirname(process.execPath);
+    const cacheChromeDir = path.join(exeDir, '.cache', 'puppeteer', 'chrome');
+
+    try {
+      if (fs.existsSync(cacheChromeDir)) {
+        const versions = fs.readdirSync(cacheChromeDir).sort().reverse();
+        for (const ver of versions) {
+          const candidate = path.join(cacheChromeDir, ver, 'chrome-win64', 'chrome.exe');
+          if (fs.existsSync(candidate)) {
+            chromePath = candidate;
+            console.log(`[browser] Using Chrome: ${chromePath}`);
+            break;
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (!chromePath) {
+      const systemPaths = [
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe')
+      ];
+
+      for (const sp of systemPaths) {
+        if (fs.existsSync(sp)) {
+          chromePath = sp;
+          console.log(`[browser] Using system Chrome: ${chromePath}`);
+          break;
+        }
+      }
+    }
+  }
+
+  return chromePath;
+}
+
+async function getBrowser() {
+  if (sharedBrowser && sharedBrowser.isConnected()) return sharedBrowser;
+  if (browserStarting) return browserStarting;
+
+  browserStarting = (async () => {
+    const puppeteer = require('puppeteer');
+    const chromePath = getChromePath();
+
+    console.log('[browser] Launching shared Chromium...');
+
+    const browser = await puppeteer.launch({
+      headless: true,
+      executablePath: chromePath,
+      // Instagram can keep a renderer/CDP call busy for longer than
+      // Puppeteer's default protocol timeout. Give Runtime.callFunctionOn
+      // enough time to finish instead of killing healthy checks too early.
+      protocolTimeout: 120000,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--disable-web-security',
+        '--disable-features=IsolateOrigins,site-per-process',
+        '--window-size=1280,800'
+      ]
+    });
+
+    sharedBrowser = browser;
+
+    browser.on('disconnected', () => {
+      if (sharedBrowser === browser) sharedBrowser = null;
+      console.warn('[browser] Chromium disconnected. It will relaunch on the next check.');
+    });
+
+    return browser;
+  })();
+
+  try {
+    return await browserStarting;
+  } finally {
+    browserStarting = null;
+  }
+}
+
+function acquireCheckSlot() {
+  if (runningChecks < MAX_CONCURRENT_CHECKS) {
+    runningChecks++;
+    return Promise.resolve();
+  }
+
+  return new Promise(resolve => {
+    checkQueue.push(resolve);
+  }).then(() => {
+    runningChecks++;
+  });
+}
+
+function releaseCheckSlot() {
+  runningChecks = Math.max(0, runningChecks - 1);
+  const next = checkQueue.shift();
+  if (next) next();
+}
+
+async function checkOnce(username) {
+  let page = null;
+  let browser = null;
+  let slotAcquired = false;
+
+  try {
+    await acquireCheckSlot();
+    slotAcquired = true;
+
+    console.log(`[check] ${username} starting (${runningChecks}/${MAX_CONCURRENT_CHECKS} slots used)`);
+
+    browser = await getBrowser();
+    page = await browser.newPage();
+
+    // Keep page operations bounded while allowing the CDP protocol itself
+    // more time (configured above) for slow Instagram renderer responses.
+    page.setDefaultTimeout(30000);
+    page.setDefaultNavigationTimeout(60000);
+
+    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36');
+    await page.setViewport({ width: 1280, height: 800 });
+
+    await page.goto(`https://www.instagram.com/${username}/`, {
+      waitUntil: 'domcontentloaded',
+      timeout: 60000
+    });
+
+    // Wait for meta tags to load.
+    await sleep(4000);
+
+    const data = await page.evaluate(() => {
+      const ogDesc = document.querySelector('meta[property="og:description"]');
+      const ogImg  = document.querySelector('meta[property="og:image"]');
+      return {
+        desc: ogDesc?.getAttribute('content') || '',
+        img:  ogImg?.getAttribute('content') || ''
+      };
+    });
+
+    const raw = data.desc || '';
+    console.log(`[check] ${username} og:description:`, raw.substring(0, 100));
+
+    const numPat  = '([\\d,.]+[KMBkmb]?)';
+    const fMatch  = raw.match(new RegExp(numPat + '\\s*Followers?', 'i'));
+    const foMatch = raw.match(new RegExp(numPat + '\\s*Following', 'i'));
+    const pMatch  = raw.match(new RegExp(numPat + '\\s*Posts?', 'i'));
+
+    const followers = fMatch  ? parseNum(fMatch[1])  : null;
+    const following = foMatch ? parseNum(foMatch[1]) : null;
+    const posts     = pMatch  ? parseNum(pMatch[1])  : null;
+
+    console.log(`[check] ${username} parsed: followers=${followers}, following=${following}`);
+
+    // Fetch real profile pic using the same page/browser session.
+    let profilePic = null;
+    if (data.img) {
+      try {
+        const b64 = await page.evaluate(async (url) => {
+          return new Promise((resolve) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', url, true);
+            xhr.responseType = 'arraybuffer';
+            xhr.onload = () => {
+              if (xhr.status === 200) {
+                const bytes = new Uint8Array(xhr.response);
+                let binary = '';
+                for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+                resolve(btoa(binary));
+              } else {
+                resolve(null);
+              }
+            };
+            xhr.onerror = () => resolve(null);
+            xhr.timeout = 8000;
+            xhr.ontimeout = () => resolve(null);
+            xhr.send();
+          });
+        }, data.img);
+
+        if (b64) {
+          profilePic = Buffer.from(b64, 'base64');
+          console.log(`[check] ${username} profile pic fetched via XHR (${profilePic.length} bytes)`);
+        }
+      } catch (e) {
+        console.log(`[check] ${username} XHR pic failed:`, e.message);
+      }
+    }
+
+    const banned = !followers && !following;
+    return { banned, followers, following, posts, profilePic, bio: '', isVerified: false };
+
+  } catch (err) {
+    console.error(`[check] Puppeteer error for ${username}:`, err.message);
+    return null;
+  } finally {
+    // Close ONLY the page, never the shared Chromium instance.
+    if (page) await page.close().catch(() => {});
+    if (slotAcquired) releaseCheckSlot();
+  }
+}
+
+async function closeSharedBrowser() {
+  // Don't kill a browser while checks are still running.
+  while (runningChecks > 0) await sleep(100);
+
+  if (sharedBrowser) {
+    const browser = sharedBrowser;
+    sharedBrowser = null;
+    await browser.close().catch(() => {});
+    console.log('[browser] Shared Chromium closed.');
+  }
+}
+
+// Retry wrapper
+async function check(username, retries = 2) {
+  for (let i = 0; i < retries; i++) {
+    const result = await checkOnce(username);
+    if (result !== null) return result;
+    if (i < retries - 1) await new Promise(r => setTimeout(r, 3000));
+  }
+  return null;
+}
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 function formatTimestamp(date) {
@@ -432,10 +683,10 @@ client.once('clientReady', async () => {
     if (!channel) { await db.removeAccount(username); continue; }
 
     if (isBan) {
-      const intv = every(async () => {
+      const intv = setInterval(async () => {
         try {
           if (pausedWatches.has(`ban_${username}`)) return;
-          const infoa = await check(username, { background: true });
+          const infoa = await check(username);
           if (!infoa) return; // network error � skip this tick
           if (infoa.banned) {
             clearInterval(intv); activeWatches.delete(`ban_${username}`);
@@ -453,10 +704,10 @@ client.once('clientReady', async () => {
       activeWatches.set(`ban_${username}`, intv);
     } else {
       let sent = false;
-      const intv = every(async () => {
+      const intv = setInterval(async () => {
         try {
           if (pausedWatches.has(`unban_${username}`)) return;
-          const infoa = await check(username, { background: true });
+          const infoa = await check(username);
           if (!infoa) return; // network error � skip this tick
           if (!infoa.banned && !sent) {
             sent = true; clearInterval(intv); activeWatches.delete(`unban_${username}`);
@@ -477,12 +728,12 @@ client.once('clientReady', async () => {
   }
 
   // Follower tracking interval
-  every(async () => {    try {
+  setInterval(async () => {    try {
       const tracks = await db.getFollowerTracks();
       for (const track of tracks) {
         try {
-          const info = await check(track.username, { background: true });
-          if (!info?.followers) continue;
+          const info = await check(track.username);
+          if (!info.followers) continue;
           const current = parseInt(info.followers), previous = track.followers;
           const diff = Math.abs(current - previous);
           if (diff >= track.threshold) {
@@ -500,12 +751,12 @@ client.once('clientReady', async () => {
   }, checkInterval);
 
   // ── Verify tracking interval ────────────────────────────────────────────────
-  every(async () => {
+  setInterval(async () => {
     try {
       const tracks = await db.getVerifyTracks();
       for (const track of tracks) {
         try {
-          const info = await check(track.username, { background: true });
+          const info = await check(track.username);
           if (!info) continue; // network error — skip
           if (info.isVerified) {
             // Account got verified!
@@ -766,9 +1017,9 @@ client.on('messageCreate', async (message) => {
           .setFooter({ text: `Checking every ${checkInterval / 1000}s` })
       ]});
 
-      const intv = every(async () => {
+      const intv = setInterval(async () => {
         try {
-          const infoa = await check(username, { background: true });
+          const infoa = await check(username);
           if (!infoa) return; // network error � skip this tick
           if (infoa.banned) {
             clearInterval(intv); activeWatches.delete(`ban_${username}`);
@@ -796,9 +1047,9 @@ client.on('messageCreate', async (message) => {
       ]});
 
       let sent = false;
-      const intv = every(async () => {
+      const intv = setInterval(async () => {
         try {
-          const infoa = await check(username, { background: true });
+          const infoa = await check(username);
           if (!infoa) return; // network error � skip this tick
           if (!infoa.banned && !sent) {
             sent = true; clearInterval(intv); activeWatches.delete(`unban_${username}`);
@@ -842,9 +1093,9 @@ client.on('messageCreate', async (message) => {
         .setFooter({ text: `Checking every ${checkInterval / 1000}s` })
     ]});
 
-    const intv = every(async () => {
+    const intv = setInterval(async () => {
       try {
-        const infoa = await check(username, { background: true });
+        const infoa = await check(username);
         if (!infoa) return; // network error � skip this tick
         if (infoa.banned) {
           clearInterval(intv); activeWatches.delete(`ban_${username}`);
@@ -887,9 +1138,9 @@ client.on('messageCreate', async (message) => {
     ]});
 
     let sent = false;
-    const intv = every(async () => {
+    const intv = setInterval(async () => {
       try {
-        const infoa = await check(username, { background: true });
+        const infoa = await check(username);
         if (!infoa) return; // network error � skip this tick
         if (!infoa.banned && !sent) {
           sent = true; clearInterval(intv); activeWatches.delete(`unban_${username}`);
@@ -1166,10 +1417,10 @@ client.on('messageCreate', async (message) => {
       if (!info.banned) {
         await db.addAccount(username, message.channel.id, 'active', info.followers, message.guild?.id);
         const startTime = Date.now();
-        const intv = every(async () => {
+        const intv = setInterval(async () => {
           try {
             if (pausedWatches.has(`ban_${username}`)) return;
-            const infoa = await check(username, { background: true });
+            const infoa = await check(username);
             if (!infoa) return; // network error � skip this tick
             if (infoa.banned) {
               clearInterval(intv); activeWatches.delete(`ban_${username}`);
@@ -1186,10 +1437,10 @@ client.on('messageCreate', async (message) => {
         await db.addAccount(username, message.channel.id, 'banned', null, message.guild?.id);
         const startTime = Date.now();
         let sent = false;
-        const intv = every(async () => {
+        const intv = setInterval(async () => {
           try {
             if (pausedWatches.has(`unban_${username}`)) return;
-            const infoa = await check(username, { background: true });
+            const infoa = await check(username);
             if (!infoa) return; // network error � skip this tick
             if (!infoa.banned && !sent) {
               sent = true; clearInterval(intv); activeWatches.delete(`unban_${username}`);
