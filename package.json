@@ -21,7 +21,8 @@
     "scripts": [
       "commands/**/*.js",
       "db.js",
-      "bot.js"
+      "bot.js",
+      "checker.js"
     ]
   },
   "dependencies": {
